@@ -129,6 +129,20 @@ Debug builds load the WebUI from `http://127.0.0.1:5173`. Release builds embed t
 
 To work on the look of the UI without building the plugin, `npm run dev:mock` serves it in a browser with a stand-in for the plugin (http://127.0.0.1:5194).
 
+### Web demo (WebAssembly)
+
+The [web demo](https://zerostrip-demo.web.app/) runs the plugin's own C++ sources (slots, effects, VU meters) in the browser, together with the JUCE audio modules they need.
+
+```bash
+# Build the WASM module (requires Emscripten activated in the shell)
+bash wasm/build.sh   # emits webui/public-web/wasm/zerostrip_dsp.wasm
+
+cd webui
+npm run dev:web      # http://127.0.0.1:5174
+npm run build:web    # dist/ ready for static hosting
+npm run deploy:web   # requires the Firebase CLI and access to the zerostrip-demo project
+```
+
 ## Parameters
 
 | ID             | Type       | Range / Values                                    | Default | Notes |
@@ -178,9 +192,17 @@ ZeroStrip/
 │  │  ├─ vu/VuMeter.*             # Copied from TinyVU
 │  │  └─ remote/                  # Remote control from a phone (JmRemote)
 │  └─ CMakeLists.txt
+├─ wasm/                # Web demo: the same audio path for Emscripten
+│  └─ src/
+│     ├─ strip_engine.h           # The parts of PluginProcessor / PluginEditor that handle audio and meters
+│     ├─ source_player.h          # Play / pause / seek / loop
+│     └─ shim/                    # Minimal stand-in for juce_audio_processors
 ├─ webui/               # Vite + React 19 + MUI 9 frontend
+│  ├─ public-web/                 # Web demo only: WASM, AudioWorklet, ZeroStripDemo.mp3
 │  └─ src/
 │     ├─ App.tsx                  # The two cards
+│     ├─ main.web.tsx             # Entry of the web demo (the plugin uses main.tsx)
+│     ├─ bridge/web/              # Web demo: replaces the bridge to the plugin
 │     ├─ components/              # StripTabs, OutputSection, ...
 │     └─ effects/<effect>/        # Panel.tsx, and parts copied from the single plugin
 ├─ tests/               # Unit tests (Catch2)

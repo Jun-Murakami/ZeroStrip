@@ -22,5 +22,5 @@
     "noUncheckedSideEffectImports": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "vite.config.mock.ts"]
+  "include": ["vite.config.ts", "vite.config.mock.ts", "vite.config.web.ts"]
 }

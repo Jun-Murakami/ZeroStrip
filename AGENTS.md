@@ -38,6 +38,7 @@
 - Linux: `bash build_linux.sh` — VST3 / LV2 / CLAP / Standalone をビルドし `releases/<VERSION>/ZeroStrip_<VERSION>_Linux_VST3_LV2_CLAP_Standalone.zip` を生成。配布用は親フォルダの `build-in-docker.sh`（AlmaLinux 8 のコンテナ）で作る
 - WebUI dev: `cd webui && npm install && npm run dev`。プラグイン無しで画面だけ見るときは `npm run dev:mock`
 - 型チェックのみ: `cd webui && npx tsc -b --noEmit`
+- Web デモ: WASM を作ってから `cd webui && npm run dev:web` / `build:web` / `deploy:web`（https://zerostrip-demo.web.app/）。WASM の作り方は CLAUDE.md の「Web デモ」
 
 ## テスト
 

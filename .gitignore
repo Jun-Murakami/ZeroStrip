@@ -17,6 +17,11 @@
 /webui/dist/
 /webui/.vite/
 
+# Web demo: build output, and the WASM copied from wasm/dist
+/wasm/build/
+/webui/public-web/wasm/
+/webui/.firebase/
+
 # IDE and OS files
 .DS_Store
 Thumbs.db

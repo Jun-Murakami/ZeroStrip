@@ -71,6 +71,26 @@
 - AAX SDK は `aax-sdk/` 配下に配置された場合のみ自動的に有効化。署名は `.env` に PACE 情報（ZeroStrip 用の Wrap Config GUID）がある場合だけ
 - LV2URI: `https://junmurakami.com/apps/zerostrip`、CLAP ID / Bundle ID: `com.junmurakami.zerostrip`、プラグインコード `ZrSt`。どれもバージョンを跨いで変更しない
 
+### Web デモ（WASM）
+
+- https://zerostrip-demo.web.app/ 。`wasm/` は `plugin/src` の `StripChain`・各 `*Unit`・DSP・`VuMeter` を**そのまま**コンパイルする（移植版は無い）。JUCE も音声処理のモジュールは本物で、`juce_audio_processors` だけ `wasm/src/shim/` の最小限の代わりを使う。プラグインのソースが新しい JUCE の型や関数を使い始めたら、shim にも足す
+- `wasm/src/strip_engine.h` は `PluginProcessor::processBlock` と `PluginEditor` の `emit*` に当たる部分。**この 2 つを変えたら合わせる**。スロットの操作（`SlotEditor`）は `webui/src/bridge/web/WebParamState.ts` にある
+- パラメータの一覧は `tests/parameters.txt` をビルド時に読む（写しは無い）
+- WASM は denormal を 0 にできず、無音が続くと計算が何十倍も遅くなる。`addInaudibleNoise`（-300 dB）はそのためのもので、外さない
+- Web だけの画面（再生バー、メニュー、外枠）は `main.web.tsx` からだけ読み込み、プラグインには入れない
+- Web デモには外部入力が無いので、再生している音そのものをサイドチェインとみなす
+- **DSP を変えたら WASM も作り直す**。macOS / Linux は `bash wasm/build.sh`。Windows は PowerShell で（`emsdk` は隣のフォルダ）:
+
+  ```powershell
+  ..\emsdk\emsdk_env.ps1
+  New-Item -ItemType Directory -Force wasm\build, wasm\dist, webui\public-web\wasm | Out-Null
+  cd wasm\build
+  emcmake.bat cmake .. -G Ninja
+  ninja
+  Copy-Item -Force dist\zerostrip_dsp.wasm ..\dist\
+  Copy-Item -Force dist\zerostrip_dsp.wasm ..\..\webui\public-web\wasm\
+  ```
+
 ### JUCE パッチ機構（Linux WebView 修正）
 
 - `patches/juce-webview-linux-{utf8,ldpath,soname,childlog,focus}.patch` を `cmake/ApplyJucePatch.cmake` が configure 時に冪等適用する（`git apply --reverse --check` で適用済みを判定し、未適用のみ apply）。**適用失敗・パッチ欠落は FATAL**（かつて WARNING で握りつぶし、パッチ無しバイナリを黙って出荷する事故があった）。失敗時は **touched files を `git checkout HEAD --` で pristine 化して全パッチを再適用する自動リカバリ**を持つ（旧版が焼き込まれた stale ツリーを回復）。

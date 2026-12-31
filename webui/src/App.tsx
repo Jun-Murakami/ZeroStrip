@@ -23,12 +23,14 @@ const STRIP_CARD_HEIGHT = 72;
 const MIN_WIDTH = 640;
 const MIN_HEIGHT = 400 + STRIP_CARD_HEIGHT;
 const CARD_GAP = 8;
+// Web デモ（WebDemoFrame.tsx のカードの中に、この画面がそのまま入る）
+const IS_WEB = import.meta.env.VITE_RUNTIME === 'web';
 
 const selection = (value: string) => ({ WebkitUserSelect: value, msUserSelect: value, userSelect: value });
 
 function App() {
   // スマホリモート（JmRemote）の Remote ボタンと、スマホの Identify による枠の点滅
-  const remote = useRemote(false);
+  const remote = useRemote(IS_WEB);
   const { units, active, select, insert, move } = useSlots();
   const [licenseOpen, setLicenseOpen] = useState(false);
   useHostShortcutForwarding();
@@ -47,10 +49,10 @@ function App() {
     });
   }, []);
 
-  // 右クリック抑制。入力系要素・明示 opt-in クラス・DEV モードは除外。
+  // 右クリック抑制。入力系要素・明示 opt-in クラス・DEV モード・Web デモは除外。
   useEffect(() => {
     const onContextMenu = (e: MouseEvent) => {
-      if (import.meta.env.DEV) return;
+      if (import.meta.env.DEV || IS_WEB) return;
       const t = e.target as HTMLElement | null;
       if (t && !t.closest('input, textarea, select, [contenteditable="true"], .allow-contextmenu')) e.preventDefault();
     };
@@ -72,7 +74,7 @@ function App() {
       />
       <Box
         sx={{
-          height: '100vh',
+          height: '100%', // #root = 窓の高さ（App.css）。Web デモではカードの高さ
           display: 'flex',
           flexDirection: 'column',
           p: 2,
@@ -123,7 +125,7 @@ function App() {
           {unit === null ? <EmptyPanel slot={active} /> : <EffectPanel key={unit} unit={unit} />}
         </Paper>
 
-        <ResizeHandle minWidth={MIN_WIDTH} minHeight={MIN_HEIGHT} />
+        {!IS_WEB && <ResizeHandle minWidth={MIN_WIDTH} minHeight={MIN_HEIGHT} />}
       </Box>
 
       <LicenseDialog open={licenseOpen} onClose={() => setLicenseOpen(false)} />
