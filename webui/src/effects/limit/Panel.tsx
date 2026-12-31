@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Jun Murakami
+import { useEffect, useRef, useState } from 'react';
+import { Box, Button, Tooltip, Typography } from '@mui/material';
+import { juceBridge } from '../unitBridge';
+import { useJuceComboBoxIndex, useJuceSliderState, useJuceToggleValue } from './hooks/useJuceParam';
+import { ParameterFader } from './components/ParameterFader';
+import { ReleaseSection } from './components/ReleaseSection';
+import { GainReductionMeterBar, LevelMeterBar, LoudnessMeterBar, MeterHoldText } from './components/VUMeter';
+import { WaveformView } from './components/WaveformView';
+import {
+  ingestMeterUpdate,
+  readGr,
+  readInL,
+  readInLkfs,
+  readInR,
+  readOutL,
+  readOutLkfs,
+  readOutMax,
+  readOutR,
+  resetGrHold,
+  resetInHold,
+  resetMetersForMode,
+  resetOutHold,
+} from './store/meterStore';
+import type { MeterUpdateData } from './types';
+
+// ZeroLimit の App.tsx のカードの中身（配置を変えたら、両方に入れる）。
+//  部品は scripts/sync-effects.mjs が ZeroLimit から写したもの。
+
+// APVTS のレンジは THRESHOLD / OUTPUT_GAIN 共に -30..0 dB。
+//  純粋関数なのでモジュールスコープに置き、effect 依存配列を安定させる。
+const PARAM_MIN_DB = -30;
+const PARAM_MAX_DB = 0;
+const clampParamDb = (db: number): number => Math.max(PARAM_MIN_DB, Math.min(PARAM_MAX_DB, db));
+const dbToNorm = (db: number): number => (clampParamDb(db) - PARAM_MIN_DB) / (PARAM_MAX_DB - PARAM_MIN_DB);
+
+type MeterMode = 'peak' | 'rms' | 'momentary';
+const MODES: MeterMode[] = ['peak', 'rms', 'momentary'];
+const MODE_LABEL: Record<MeterMode, string> = {
+  peak: 'Peak',
+  rms: 'RMS',
+  momentary: 'Momentary',
+};
+
+export function Panel() {
+  // メーターの値はモジュールに 1 つだけ置かれているので、前に開いていたユニットの値を消してから始める。
+  //  外部のストアを初期化するだけで、描画はその通知で起きるので effect で行う。
+  useEffect(() => {
+    resetMetersForMode(0);
+    resetMetersForMode(2);
+    resetGrHold();
+  }, []);
+
+  // メーター現在値（バー描画用）とピークホールド（数値表示用、クリックでリセット）は
+  //  React の state にしない（store/meterStore.ts）。meterUpdate ごとに画面全体が再レンダしないよう、
+  //  バーはキャンバスへ直接描き、ホールド表示は表示テキストが変わったときだけ書き換える。
+
+  // METERING_MODE パラメータ（APVTS 側）を useSyncExternalStore 経由で購読
+  const { index: meterModeIndex, setIndex: setMeterModeIndexJuce } = useJuceComboBoxIndex('METERING_MODE');
+  const meterMode: MeterMode = MODES[meterModeIndex] ?? 'peak';
+
+  // DISPLAY_MODE（0 = Metering, 1 = Waveform）。中央のビジュアル切替。
+  //  UI トグル本体は ReleaseSection 側（最上段右）。ここでは現在値だけ購読してレイアウト分岐に使う。
+  const { index: displayModeIndex } = useJuceComboBoxIndex('DISPLAY_MODE');
+  const isWaveformMode = displayModeIndex === 1;
+
+  // モード切替時に古い値をリセットしてちらつきを防ぐ。
+  //  JUCE は選択モードに該当するデータしか送らないため、切替直後の一瞬、
+  //  UI は新モードで描画する一方で内部の値は旧モードのままになる。
+  //  そのフレームで一時的に旧値が新モード UI 上に露出するのがちらつきの正体。
+  //  切替ハンドラで新モード側の値を MIN に落としておけば（meterStore の resetMetersForMode）、
+  //  次の meterUpdate 到着でフレッシュな値に置き換わるまでの 1 フレームは "無音" 表示になって自然。
+  const cycleMeterMode = () => {
+    const next = (meterModeIndex + 1) % MODES.length;
+    resetMetersForMode(next);
+    setMeterModeIndexJuce(next);
+  };
+
+  // Waveform モード時は METERING_MODE を Peak (=0) に固定する。
+  //  実行は Waveform/Metering トグル（ReleaseSection 側）の onClick で
+  //  DISPLAY_MODE と同じハンドラ内で同時更新する（useEffect で値変化を監視しない方針）。
+
+  // ============================
+  // Threshold / Output Gain の Link 機能
+  // ============================
+  //   - Link ON の瞬間の (Output - Threshold) のオフセットを記憶し、
+  //     以降は片方を動かすともう片方も同じ delta だけ動く。
+  //   - どちらかがレンジ端 (-30..0) にぶつかったら、そちらをクランプ。
+  //     もう片方は継続可能（オフセット一時崩れ、戻れば回復）。
+  //   - JUCE からのエコーで無限ループしないように mirroring 中フラグを見る。
+  // Threshold / Output Gain は mirror 処理で state オブジェクトだけ必要なので、
+  //  value の購読をしない useJuceSliderState を使う。これにより T/O の値変化
+  //  （rapid drag 中は毎フレーム発生）で画面が再レンダーされなくなり、
+  //  Link ON 時の操作側フェーダーのワブリングが解消される。
+  const thresholdSlider = useJuceSliderState('THRESHOLD');
+  const outputGainSlider = useJuceSliderState('OUTPUT_GAIN');
+  const { value: linkActive, setValue: setLinkJuce } = useJuceToggleValue('LINK');
+
+  // Link state を listener クロージャから参照するための Latest Ref。
+  //  ref 書き込みは render 中ではなく effect で行う（render 中の書き込みは concurrent mode で
+  //  破棄されうるため）。listener が走るのはスライダー drag 中であり、LINK トグル直後の
+  //  1 フレームではないため effect 反映で十分（タイミング上の取りこぼしは起きない）。
+  const linkActiveRef = useRef<boolean>(linkActive);
+  useEffect(() => {
+    linkActiveRef.current = linkActive;
+  }, [linkActive]);
+
+  // Link ON 時点（特に OFF→ON 遷移時）の (Output - Threshold) オフセットを確定する。
+  //  ユーザー操作は toggleLink() 側でも設定するが、DAW オートメーション経由の linkActive 変化も
+  //  この effect がカバーする（linkActive が true になった時のみ再計算）。
+  const deltaRef = useRef<number>(0);
+  useEffect(() => {
+    if (!linkActive) return;
+    const tNow = thresholdSlider ? thresholdSlider.getScaledValue() : 0;
+    const oNow = outputGainSlider ? outputGainSlider.getScaledValue() : 0;
+    deltaRef.current = oNow - tNow;
+  }, [linkActive, thresholdSlider, outputGainSlider]);
+
+  // ループ止めの 2 軸:
+  //   (1) idempotent: 書こうとしている値と相手の現在値が既に一致していればスキップ
+  //       → 平常時の echo が綺麗にループを自然終端させる
+  //   (2) suppress window: 書き込み直後の約 80ms は相手の listener を黙らせる
+  //       → ユーザーが T を連続ドラッグしたとき、非同期で後から届く O echo が
+  //          「過去の O 値」をベースに T を書き戻してしまう race を防ぐ
+  const SYNC_TOLERANCE_DB = 0.05;
+  const SUPPRESS_WINDOW_MS = 80;
+  const suppressThresholdUntilRef = useRef<number>(0);
+  const suppressOutputUntilRef    = useRef<number>(0);
+
+  // Threshold 変化 → Output をミラー（必要な時のみ）
+  useEffect(() => {
+    if (!thresholdSlider || !outputGainSlider) return;
+    const id = thresholdSlider.valueChangedEvent.addListener(() => {
+      if (Date.now() < suppressThresholdUntilRef.current) return; // 自分で書いた echo は黙殺
+      if (! linkActiveRef.current) return;
+      const curT = thresholdSlider.getScaledValue();
+      const curO = outputGainSlider.getScaledValue();
+      const desiredO = clampParamDb(curT + deltaRef.current);
+      if (Math.abs(curO - desiredO) < SYNC_TOLERANCE_DB) return;
+      suppressOutputUntilRef.current = Date.now() + SUPPRESS_WINDOW_MS;
+      outputGainSlider.setNormalisedValue(dbToNorm(desiredO));
+    });
+    return () => thresholdSlider.valueChangedEvent.removeListener(id);
+  }, [thresholdSlider, outputGainSlider]);
+
+  // Output 変化 → Threshold をミラー（必要な時のみ）
+  useEffect(() => {
+    if (!thresholdSlider || !outputGainSlider) return;
+    const id = outputGainSlider.valueChangedEvent.addListener(() => {
+      if (Date.now() < suppressOutputUntilRef.current) return;
+      if (! linkActiveRef.current) return;
+      const curO = outputGainSlider.getScaledValue();
+      const curT = thresholdSlider.getScaledValue();
+      const desiredT = clampParamDb(curO - deltaRef.current);
+      if (Math.abs(curT - desiredT) < SYNC_TOLERANCE_DB) return;
+      suppressThresholdUntilRef.current = Date.now() + SUPPRESS_WINDOW_MS;
+      thresholdSlider.setNormalisedValue(dbToNorm(desiredT));
+    });
+    return () => outputGainSlider.valueChangedEvent.removeListener(id);
+  }, [thresholdSlider, outputGainSlider]);
+
+  const toggleLink = () => {
+    const next = ! linkActive;
+    if (next) {
+      // setLinkJuce 呼び出しの前に delta を確定させておくことで、
+      //  直後に飛んでくる valueChangedEvent に依存せず一貫した値になる
+      const tNow = thresholdSlider ? thresholdSlider.getScaledValue() : 0;
+      const oNow = outputGainSlider ? outputGainSlider.getScaledValue() : 0;
+      deltaRef.current = oNow - tNow;
+    }
+    setLinkJuce(next);
+  };
+
+  // 直近の meteringMode を ref で保持。DAW オートメーション等で外部からモードが
+  //  変わったとき、"新モード × 旧値" の 1 フレームを防ぐために値リセットを挟む。
+  const lastMeterModeRef = useRef<number>(meterModeIndex);
+  useEffect(() => {
+    const id = juceBridge.addEventListener('meterUpdate', (d: unknown) => {
+      const m = d as MeterUpdateData;
+      const mode = typeof m.meteringMode === 'number' ? m.meteringMode : lastMeterModeRef.current;
+
+      // モード変化を検出したら、その新モード側の値を一旦 MIN にしてからフレッシュ値を入れる。
+      if (mode !== lastMeterModeRef.current) {
+        lastMeterModeRef.current = mode;
+        resetMetersForMode(mode);
+      }
+
+      // 値とホールドは meterStore へ（React の state にしない）。描画は rAF でまとめて行われる。
+      ingestMeterUpdate(m, mode);
+    });
+    return () => juceBridge.removeEventListener(id);
+  }, []);
+
+  // メインコントロール領域（Paper 内、Release セクションを除いた部分）のサイズを観測。
+  //  フェーダー / メーターの高さとバー幅を動的に算出する。
+  //  加えて「リサイズ中」状態を debounce で検出 → WaveformView に伝えて描画を一時停止する
+  //   （ウィンドウドラッグ中は ResizeObserver が 60Hz+ で連続発火し、canvas 再 alloc と
+  //    ポリゴン描画が重なって重くなるため）。
+  const mainRef = useRef<HTMLDivElement | null>(null);
+  const [mainSize, setMainSize] = useState<{ width: number; height: number }>({ width: 520, height: 260 });
+  const [isResizing, setIsResizing] = useState(false);
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = entry.contentRect.width;
+        const h = entry.contentRect.height;
+        setMainSize((prev) => (prev.width !== w || prev.height !== h ? { width: w, height: h } : prev));
+      }
+      // 連続発火している間は true、最後の発火から 150ms 静寂になったら false に戻す
+      setIsResizing(true);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => setIsResizing(false), 150);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  }, []);
+
+  // --- 派生サイズ ---
+  //   フェーダー / メーターの縦長部分 (slider rail or canvas) に割り当てる高さ。
+  //   メーター列のヘッダ(36) + hold 行(14 + mt 2) + モード切替ボタン(22 + mt 4) の 78px を差し引く。
+  const meterAndFaderHeight = Math.max(80, Math.floor(mainSize.height - 78));
+
+  //   中央メーター領域の幅 = 全体幅 - フェーダー幅×2 (60×2) - grid の gap 2(=16)×2 = 全体 -152
+  //   そこから GR バー幅と IN/OUT 間のセンターギャップ(0.25×2 = 4) を差し引いて 2 等分。
+  //   ※ IN/OUT 列・L/R バーの最小値クランプは外してあり、ウィンドウを縮めるとそのまま縮む。
+  //     負値防止のため Math.max(0, ...) のみ残している。
+  const grBarWidth = 48;
+  const meterAreaWidth = Math.max(0, mainSize.width - 60 * 2 - 16 * 2);
+  const meterColumnWidth = Math.max(0, Math.floor((meterAreaWidth - grBarWidth - 4) / 2));
+  //   L/R ペアの各バー幅（gap 0.25 = 2px を引いて半分）
+  const levelBarWidth = Math.max(0, Math.floor((meterColumnWidth - 2) / 2));
+
+  // Waveform モード時のレイアウト：
+  //   [Waveform ... | 薄 GR | 薄 OUT(merged)]
+  //   右側の薄いバー 2 本分と gap を確保し、残りを波形キャンバスに割り当てる。
+  const thinBarWidth = 18;
+  const thinGap = 2;
+  const waveformWidth = Math.max(0, meterAreaWidth - thinBarWidth * 2 - thinGap * 2);
+
+  return (
+    <Box
+      sx={{
+        p: 2,
+        flex: 1,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'flex-start',
+        gap: 0,
+      }}
+    >
+      <Box
+        ref={mainRef}
+        sx={{
+          width: '100%',
+          flex: 1,
+          minHeight: 0,
+          display: 'grid',
+          gridTemplateColumns: 'auto 1fr auto',
+          gap: 2,
+          alignItems: 'flex-start',
+          position: 'relative',
+        }}
+      >
+        {/* Threshold と Output Gain の Link トグル。
+            THRESHOLD / OUTPUT ラベルの行と同じ Y に、主画面の水平中央に配置する。 */}
+        <Box
+          sx={{
+            position: 'absolute',
+            mt: -0.5,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 2,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 0.25,
+            userSelect: 'none',
+          }}
+        >
+          <Tooltip title='Link Threshold ⇔ Output Gain' arrow>
+            <Button
+              onClick={toggleLink}
+              size='small'
+              variant='contained'
+              aria-pressed={linkActive}
+              sx={{
+                minWidth: 'auto',
+                px: 1,
+                py: 0.2,
+                height: 18,
+                textTransform: 'none',
+                letterSpacing: 0.5,
+                border: '2px solid',
+                borderColor: linkActive ? 'primary.main' : 'divider',
+                backgroundColor: linkActive ? 'primary.main' : 'transparent',
+                color: linkActive ? 'background.paper' : 'text.primary',
+                '&:hover': {
+                  backgroundColor: linkActive ? 'primary.dark' : 'grey.700',
+                },
+              }}
+            >
+              {'‹ Link ›'}
+            </Button>
+          </Tooltip>
+        </Box>
+
+        {/* 左: Threshold フェーダー */}
+        <ParameterFader
+          parameterId='THRESHOLD'
+          label='THRESHOLD'
+          sliderHeight={meterAndFaderHeight}
+          min={-30}
+          max={0}
+          defaultValue={0}
+          wheelStep={1}
+          wheelStepFine={0.1}
+          scaleMarks={[
+            { value: 0, label: '0' },
+            { value: -3, label: '-3' },
+            { value: -6, label: '-6' },
+            { value: -9, label: '-9' },
+            { value: -12, label: '-12' },
+            { value: -18, label: '-18' },
+            { value: -24, label: '-24' },
+            { value: -30, label: '-30' },
+          ]}
+        />
+
+        {/* 中央: メーター群（モード別に出し分け）+ 下段にモード切替ボタン
+            フェーダー側も各メーター側もヘッダを height: 36 に固定しているため、
+            ここでは追加の mt を取らない（バー上端と rail 上端は自動で揃う）。 */}
+        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          {isWaveformMode ? (
+            // ---- Waveform モード: 左に波形キャンバス、右に細い GR + OUT(merged) ----
+            <Box sx={{ display: 'flex', gap: `${thinGap}px`, alignItems: 'flex-start' }}>
+              {/* Waveform キャンバス（ヘッダ分 36px の空きをつくって他列とバー上端を揃える） */}
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                <Box sx={{ height: 36 }} />
+                <WaveformView width={waveformWidth} height={meterAndFaderHeight} isResizing={isResizing} />
+                {/* hold 行と高さを揃える空きボックス（モード切替でズレないため） */}
+                <Box sx={{ mt: 0.25, height: 14 }} />
+              </Box>
+
+              {/* 薄い GR */}
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                <GainReductionMeterBar read={readGr} width={thinBarWidth} height={meterAndFaderHeight} compact />
+                <Tooltip title='Reset Hold'>
+                  <Box
+                    onClick={resetGrHold}
+                    sx={{ mt: 0.25, display: 'flex', alignItems: 'center', justifyContent: 'center', height: 14, cursor: 'pointer', userSelect: 'none' }}
+                  >
+                    <MeterHoldText kind='gr' fontSize='9px' width={thinBarWidth} />
+                  </Box>
+                </Tooltip>
+              </Box>
+
+              {/* 薄い OUT（merged: max(L,R) を単バーで） */}
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                <LevelMeterBar
+                  read={readOutMax}
+                  label='OUT'
+                  width={thinBarWidth}
+                  height={meterAndFaderHeight}
+                />
+                <Tooltip title='Reset Hold'>
+                  <Box
+                    onClick={resetOutHold}
+                    sx={{ mt: 0.25, display: 'flex', alignItems: 'center', justifyContent: 'center', height: 14, cursor: 'pointer', userSelect: 'none' }}
+                  >
+                    <MeterHoldText kind='outMax' fontSize='9px' width={thinBarWidth} />
+                  </Box>
+                </Tooltip>
+              </Box>
+            </Box>
+          ) : (
+          // ---- Metering モード（従来のメーター 3 列） ----
+          // メーター 3 列を隣接させる（列幅を固定して左右にズレないように）
+          <Box sx={{ display: 'flex', gap: 0.25, alignItems: 'flex-start' }}>
+            {/* IN */}
+            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: meterColumnWidth }}>
+              {meterMode === 'momentary' ? (
+                <>
+                  <LoudnessMeterBar read={readInLkfs} label='IN' width={meterColumnWidth} height={meterAndFaderHeight} />
+                  <Tooltip title='Reset Hold'>
+                    <Box
+                    onClick={resetInHold}
+                    sx={{
+                      mt: 0.25,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      height: 14,
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                    }}
+                  >
+                      <MeterHoldText kind='inLkfs' fontSize='10px' width={meterColumnWidth} />
+                    </Box>
+                  </Tooltip>
+                </>
+              ) : (
+                <>
+                  {/* バーと "L IN R" ラベル行。IN は中央に絶対配置 */}
+                  <Box sx={{ position: 'relative', display: 'flex', gap: 0.25 }}>
+                    <LevelMeterBar read={readInL} label='L' width={levelBarWidth} height={meterAndFaderHeight} />
+                    <LevelMeterBar read={readInR} label='R' width={levelBarWidth} height={meterAndFaderHeight} />
+                    <Typography
+                      sx={{
+                        position: 'absolute',
+                        // L/R ラベル（36px ヘッダ下端）のすぐ上に重ねる
+                        top: '12px',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        fontSize: '9px',
+                        color: 'text.secondary',
+                        fontWeight: 600,
+                        lineHeight: 1,
+                        pointerEvents: 'none',
+                      }}
+                    >
+                      IN
+                    </Typography>
+                  </Box>
+                  <Tooltip title='Reset Hold'>
+                    <Box
+                      onClick={resetInHold}
+                      sx={{
+                        mt: 0.25,
+                        display: 'flex',
+                        gap: 0.25,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        height: 14,
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                      }}
+                    >
+                      <MeterHoldText kind='inL' fontSize='10px' width={levelBarWidth} />
+                      <MeterHoldText kind='inR' fontSize='10px' width={levelBarWidth} />
+                    </Box>
+                  </Tooltip>
+                </>
+              )}
+            </Box>
+
+            {/* GR */}
+            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+              <GainReductionMeterBar read={readGr} width={grBarWidth} height={meterAndFaderHeight} />
+              <Tooltip title='Reset Hold'>
+                <Box
+                  onClick={resetGrHold}
+                  sx={{
+                    mt: 0.25,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    height: 14,
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                  }}
+                >
+                  <MeterHoldText kind='gr' fontSize='10px' width={grBarWidth} />
+                </Box>
+              </Tooltip>
+            </Box>
+
+            {/* OUT */}
+            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: meterColumnWidth }}>
+              {meterMode === 'momentary' ? (
+                <>
+                  <LoudnessMeterBar read={readOutLkfs} label='OUT' width={meterColumnWidth} height={meterAndFaderHeight} />
+                  <Tooltip title='Reset Hold'>
+                    <Box
+                    onClick={resetOutHold}
+                    sx={{
+                      mt: 0.25,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      height: 14,
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                    }}
+                  >
+                      <MeterHoldText kind='outLkfs' fontSize='10px' width={meterColumnWidth} />
+                    </Box>
+                  </Tooltip>
+                </>
+              ) : (
+                <>
+                  <Box sx={{ position: 'relative', display: 'flex', gap: 0.25 }}>
+                    <LevelMeterBar read={readOutL} label='L' width={levelBarWidth} height={meterAndFaderHeight} />
+                    <LevelMeterBar read={readOutR} label='R' width={levelBarWidth} height={meterAndFaderHeight} />
+                    <Typography
+                      sx={{
+                        position: 'absolute',
+                        // L/R ラベル（36px ヘッダ下端）のすぐ上に重ねる
+                        top: '12px',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        fontSize: '9px',
+                        color: 'text.secondary',
+                        fontWeight: 600,
+                        lineHeight: 1,
+                        pointerEvents: 'none',
+                      }}
+                    >
+                      OUT
+                    </Typography>
+                  </Box>
+                  <Tooltip title='Reset Hold'>
+                    <Box
+                      onClick={resetOutHold}
+                      sx={{
+                        mt: 0.25,
+                        display: 'flex',
+                        gap: 0.25,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        height: 14,
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                      }}
+                    >
+                      <MeterHoldText kind='outL' fontSize='10px' width={levelBarWidth} />
+                      <MeterHoldText kind='outR' fontSize='10px' width={levelBarWidth} />
+                    </Box>
+                  </Tooltip>
+                </>
+              )}
+            </Box>
+          </Box>
+          )}
+
+          {/* メーター群の下にモード切替ボタン（Peak / RMS / Momentary）。
+              Waveform/Metering 切替は Release セクション最上段の右側へ移動した。
+              Waveform モード時は右端の細い OUT バーしか出ず Peak 固定なので、ここも非表示。 */}
+          {!isWaveformMode && (
+            <Tooltip title='Meter display mode (Peak / RMS / Momentary)' arrow>
+              <Button
+                onClick={cycleMeterMode}
+                size='small'
+                variant='contained'
+                sx={{
+                  mt: 0.5,
+                  textTransform: 'none',
+                  // "Momentary" も含めて固定幅にし、ラベル切替で横幅が動かないように。
+                  width: 92,
+                  minWidth: 92,
+                  px: 1,
+                  py: 0.1,
+                  height: 16,
+                  fontSize: '0.72rem',
+                  border: '1px solid',
+                  borderColor: 'divider',
+                  backgroundColor: 'transparent',
+                  color: 'text.secondary',
+                  '&:hover': { backgroundColor: 'grey.700' },
+                }}
+                aria-label='meter display mode'
+              >
+                {MODE_LABEL[meterMode]}
+              </Button>
+            </Tooltip>
+          )}
+        </Box>
+
+        {/* 右: Output Gain フェーダー */}
+        <ParameterFader
+          parameterId='OUTPUT_GAIN'
+          label='OUTPUT'
+          sliderHeight={meterAndFaderHeight}
+          min={-30}
+          max={0}
+          defaultValue={0}
+          wheelStep={1}
+          wheelStepFine={0.1}
+          scaleMarks={[
+            { value: 0, label: '0' },
+            { value: -3, label: '-3' },
+            { value: -6, label: '-6' },
+            { value: -9, label: '-9' },
+            { value: -12, label: '-12' },
+            { value: -18, label: '-18' },
+            { value: -24, label: '-24' },
+            { value: -30, label: '-30' },
+          ]}
+        />
+      </Box>
+
+      {/* Release セクション（Auto Release + 手動 release 時定数） */}
+      <ReleaseSection />
+    </Box>
+  );
+}
