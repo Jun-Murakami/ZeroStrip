@@ -40,7 +40,7 @@ function OutputGain() {
           onPointerUp={end}
           onPointerCancel={end}
           // 弧の下の何もない部分は切り落とし、下の数値に重ねない
-          sx={{ height: DIAL_HEIGHT, lineHeight: 0, overflow: 'hidden', textAlign: 'center' }}
+          sx={{ alignSelf: 'start', height: DIAL_HEIGHT, lineHeight: 0, overflow: 'hidden', textAlign: 'center' }}
         >
           <InteractiveKnob
             value={value}
@@ -93,7 +93,7 @@ function OutputVu() {
 
   return (
     <>
-      <Box sx={{ height: DIAL_HEIGHT }}>
+      <Box sx={{ alignSelf: 'start', height: DIAL_HEIGHT }}>
         <VUMeter leftSource={sources.left} rightSource={sources.right} mono={mono} referenceLevel={reference} />
       </Box>
       <Tooltip title='Level that reads 0 VU, in dBFS' arrow>
@@ -135,6 +135,8 @@ export function OutputSection() {
         columnGap: 0.75,
         // 合計を偶数にして、カードの中央に置いても 0.5 px ずれないようにする
         rowGap: '4px',
+        // 数値の段だけ。ツマミとダイヤルは上端で揃える（中の文字の基準線の決め方が WebKit と Chromium で違い、
+        //  基準線で揃えると macOS と Linux でダイヤルが 9 px 下がる）
         alignItems: 'baseline',
       }}
     >
